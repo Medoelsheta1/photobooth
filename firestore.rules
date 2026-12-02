@@ -1,0 +1,236 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isSignedIn() { return request.auth != null; }
+    function profile() { return get(/databases/$(database)/documents/users/$(request.auth.uid)).data; }
+    function isActiveUser() {
+      return isSignedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid)) && profile().active == true;
+    }
+    function hasRole(role) { return isActiveUser() && profile().role == role; }
+    function isManager() { return isActiveUser() && profile().role in ['admin', 'sales']; }
+    function text(value, max) { return value is string && value.size() <= max; }
+    function amount(value) { return value is number && value >= 0 && value <= 10000000; }
+    function paidMethod(value) { return value in ['instapay', 'vodafone_cash', 'cash', 'bank']; }
+    function validUser(d) {
+      return d.keys().hasAll(['name', 'email', 'phone', 'role', 'active'])
+        && d.keys().hasOnly(['name', 'email', 'phone', 'role', 'active', 'createdAt', 'updatedAt'])
+        && text(d.name, 100) && d.name.size() >= 2
+        && text(d.email, 254) && d.email.matches('^[^@ ]+@[^@ ]+[.][^@ ]+$')
+        && text(d.phone, 30) && d.role in ['admin', 'sales', 'operations'] && d.active is bool;
+    }
+    function validAssignment(d) {
+      return (d.assignedOperationsId == '' && d.assignedOperationsName == '')
+        || (d.assignedOperationsId is string
+          && get(/databases/$(database)/documents/users/$(d.assignedOperationsId)).data.role == 'operations'
+          && get(/databases/$(database)/documents/users/$(d.assignedOperationsId)).data.active == true
+          && d.assignedOperationsName == get(/databases/$(database)/documents/users/$(d.assignedOperationsId)).data.name);
+    }
+    function validStatusTimes(t) {
+      // Creation permits confirmed only. legalProgress/legalManagedStatus validate
+      // each newly added stage against request.time and preserve all older entries.
+      return t is map
+        && t.keys().hasOnly(['confirmed', 'picked_up', 'setup', 'live', 'done', 'cancelled'])
+        && t.confirmed is timestamp;
+    }
+    function validBooking(d) {
+      return d.keys().hasOnly(['clientName', 'phone', 'whatsapp', 'leadSource', 'eventType', 'venueName', 'address', 'mapsUrl',
+          'setupNotes', 'operationalAddons', 'operationsNotes', 'packageId', 'packageHours', 'extraHours', 'bufferHours',
+          'eventDate', 'startTime', 'startAt', 'endAt', 'effectiveEndAt', 'assignedOperationsId', 'assignedOperationsName',
+          'salesId', 'salesName', 'status', 'statusTimes', 'cancelReason', 'createdAt', 'updatedAt', 'revision'])
+        && text(d.clientName, 100) && d.clientName.size() >= 2
+        && d.phone is string && d.phone.matches('^[+][1-9][0-9]{7,14}$')
+        && d.whatsapp is string && d.whatsapp.matches('^[+][1-9][0-9]{7,14}$')
+        && d.leadSource in ['instagram', 'facebook', 'tiktok', 'whatsapp', 'referral', 'other']
+        && d.eventType in ['wedding', 'engagement', 'birthday', 'corporate', 'other']
+        && text(d.venueName, 150) && d.venueName.size() >= 2 && text(d.address, 500) && d.address.size() >= 2
+        && text(d.mapsUrl, 2000) && (d.mapsUrl == '' || d.mapsUrl.matches('^https://.*'))
+        && text(d.setupNotes, 2000) && text(d.operationalAddons, 1000) && text(d.operationsNotes, 2000)
+        && text(d.packageId, 100) && d.packageId.size() > 0
+        && d.packageHours is number && d.packageHours > 0 && d.packageHours <= 24
+        && d.extraHours is number && d.extraHours >= 0 && d.extraHours <= 24
+        && d.packageHours + d.extraHours <= 48
+        && d.bufferHours is number && d.bufferHours >= 0 && d.bufferHours <= 24
+        && (d.packageHours + d.extraHours) * 60 == int((d.packageHours + d.extraHours) * 60)
+        && d.bufferHours * 60 == int(d.bufferHours * 60)
+        && d.eventDate is string && d.eventDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && d.startTime is string && d.startTime.matches('^([01][0-9]|2[0-3]):[0-5][0-9]$')
+        && d.startAt is timestamp && d.endAt is timestamp && d.effectiveEndAt is timestamp
+        && d.endAt == d.startAt + duration.value(int((d.packageHours + d.extraHours) * 60), 'm')
+        && d.effectiveEndAt == d.endAt + duration.value(int(d.bufferHours * 60), 'm')
+        && text(d.assignedOperationsId, 128) && text(d.assignedOperationsName, 100)
+        && text(d.salesId, 128) && text(d.salesName, 100)
+        && d.status in ['confirmed', 'picked_up', 'setup', 'live', 'done', 'cancelled']
+        && validStatusTimes(d.statusTimes) && text(d.cancelReason, 500)
+        && (d.status != 'cancelled' || d.cancelReason.size() >= 3)
+        && d.createdAt is timestamp && d.updatedAt == request.time && d.revision is int && d.revision > 0;
+    }
+    function legalProgress(old, d) {
+      return (d.status == old.status && d.statusTimes == old.statusTimes)
+        || (old.status in ['confirmed', 'picked_up', 'setup', 'live']
+          && d.status == {'confirmed': 'picked_up', 'picked_up': 'setup', 'setup': 'live', 'live': 'done'}[old.status]
+          && d.statusTimes.diff(old.statusTimes).affectedKeys().hasOnly([d.status])
+          && d.statusTimes[d.status] == request.time);
+    }
+    function legalManagedStatus(old, d) {
+      return legalProgress(old, d)
+        || (d.status == 'cancelled' && old.status in ['confirmed', 'picked_up', 'setup', 'live']
+          && d.statusTimes.diff(old.statusTimes).affectedKeys().hasOnly(['cancelled'])
+          && d.statusTimes.cancelled == request.time);
+    }
+    function guardAdvanced(id) {
+      let path = /databases/$(database)/documents/schedule_guard/device;
+      let after = getAfter(path).data;
+      return after.version == (exists(path) ? get(path).data.version + 1 : 1)
+        && after.bookingId == id && after.updatedAt == request.time && after.updatedBy == request.auth.uid;
+    }
+    function financeAfter(id) { return getAfter(/databases/$(database)/documents/booking_finances/$(id)).data; }
+    function bookingAfter(id) { return getAfter(/databases/$(database)/documents/bookings/$(id)).data; }
+    function ownsBooking(id) {
+      return isManager() && (profile().role == 'admin' || bookingAfter(id).salesId == request.auth.uid);
+    }
+    function validFinance(d, id) {
+      return d.keys().hasOnly(['bookingId', 'salesId', 'currency', 'basePriceEgp', 'transportFeeEgp', 'addonsEgp',
+          'addonDescription', 'totalPriceEgp', 'depositEgp', 'depositMethod', 'depositReference', 'remainingPaidEgp',
+          'remainingMethod', 'remainingReference', 'createdAt', 'updatedAt', 'revision'])
+        && d.bookingId == id && d.salesId == bookingAfter(id).salesId && d.currency == 'EGP'
+        && amount(d.basePriceEgp) && amount(d.transportFeeEgp) && amount(d.addonsEgp)
+        && text(d.addonDescription, 1000) && (d.addonsEgp == 0 || d.addonDescription.size() > 0)
+        && amount(d.totalPriceEgp)
+        && d.totalPriceEgp >= d.basePriceEgp + d.transportFeeEgp + d.addonsEgp - 0.005
+        && d.totalPriceEgp <= d.basePriceEgp + d.transportFeeEgp + d.addonsEgp + 0.005
+        && amount(d.depositEgp) && d.depositEgp > 0 && paidMethod(d.depositMethod) && text(d.depositReference, 200)
+        && amount(d.remainingPaidEgp) && d.depositEgp + d.remainingPaidEgp <= d.totalPriceEgp + 0.00001
+        && (d.remainingMethod == '' || paidMethod(d.remainingMethod))
+        && (d.remainingPaidEgp == 0 || paidMethod(d.remainingMethod)) && text(d.remainingReference, 200)
+        && d.createdAt is timestamp && d.updatedAt == request.time && d.revision is int && d.revision > 0;
+    }
+
+    match /users/{uid} {
+      // A signed-in user may inspect only their own missing/inactive profile to show a useful access message.
+      allow get: if (isSignedIn() && uid == request.auth.uid) || hasRole('admin')
+        || (hasRole('sales') && resource.data.role == 'operations');
+      allow list: if hasRole('admin') || (hasRole('sales') && resource.data.role == 'operations');
+      // First admin is provisioned by the project owner in Firebase Console, never from a public client.
+      allow create: if hasRole('admin') && validUser(request.resource.data)
+        && request.resource.data.role in ['sales', 'operations']
+        && request.resource.data.createdAt == request.time && request.resource.data.updatedAt == request.time;
+      allow update: if hasRole('admin') && validUser(request.resource.data)
+        && request.resource.data.role == resource.data.role
+        && request.resource.data.email == resource.data.email
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'phone', 'active', 'updatedAt'])
+        && request.resource.data.updatedAt == request.time
+        && (uid != request.auth.uid || request.resource.data.active == true);
+      allow delete: if false;
+    }
+    match /packages/{id} {
+      allow read: if isManager();
+      allow create, update: if hasRole('admin')
+        && request.resource.data.keys().hasAll(['name', 'hours', 'basePriceEgp', 'description', 'active', 'updatedAt'])
+        && request.resource.data.keys().hasOnly(['name', 'hours', 'basePriceEgp', 'description', 'active', 'updatedAt'])
+        && text(request.resource.data.name, 100) && request.resource.data.name.size() >= 2
+        && request.resource.data.hours is number && request.resource.data.hours > 0 && request.resource.data.hours <= 24
+        && request.resource.data.hours * 60 == int(request.resource.data.hours * 60)
+        && amount(request.resource.data.basePriceEgp) && text(request.resource.data.description, 1000)
+        && request.resource.data.active is bool && request.resource.data.updatedAt == request.time;
+      allow delete: if hasRole('admin');
+    }
+    match /settings/general {
+      allow read: if isActiveUser();
+      allow create, update: if hasRole('admin')
+        && request.resource.data.keys().hasAll(['businessName', 'defaultBufferHours', 'timezone', 'updatedAt'])
+        && request.resource.data.keys().hasOnly(['businessName', 'defaultBufferHours', 'timezone', 'updatedAt'])
+        && text(request.resource.data.businessName, 100) && request.resource.data.businessName.size() >= 2
+        && request.resource.data.defaultBufferHours is number
+        && request.resource.data.defaultBufferHours >= 0 && request.resource.data.defaultBufferHours <= 24
+        && request.resource.data.defaultBufferHours * 60 == int(request.resource.data.defaultBufferHours * 60)
+        && request.resource.data.timezone == 'Africa/Cairo' && request.resource.data.updatedAt == request.time;
+      allow delete: if false;
+    }
+    match /schedule_guard/device {
+      allow read: if isManager();
+      allow create, update: if isManager()
+        && request.resource.data.keys().hasOnly(['version', 'bookingId', 'updatedAt', 'updatedBy'])
+        && request.resource.data.version is int
+        && request.resource.data.version == (resource == null ? 1 : resource.data.version + 1)
+        && text(request.resource.data.bookingId, 100)
+        && request.resource.data.updatedAt == request.time && request.resource.data.updatedBy == request.auth.uid
+        && bookingAfter(request.resource.data.bookingId).updatedAt == request.time
+        && (profile().role == 'admin' || bookingAfter(request.resource.data.bookingId).salesId == request.auth.uid);
+      allow delete: if false;
+    }
+    match /bookings/{id} {
+      allow read: if isManager() || (hasRole('operations') && resource.data.assignedOperationsId == request.auth.uid);
+      allow create: if isManager() && validBooking(request.resource.data) && validAssignment(request.resource.data)
+        && request.resource.data.salesId == request.auth.uid && request.resource.data.salesName == profile().name
+        && request.resource.data.operationsNotes == '' && request.resource.data.cancelReason == ''
+        && request.resource.data.status == 'confirmed'
+        && request.resource.data.statusTimes.keys().hasOnly(['confirmed'])
+        && request.resource.data.statusTimes.confirmed == request.time
+        && request.resource.data.createdAt == request.time && request.resource.data.revision == 1
+        && financeAfter(id).salesId == request.auth.uid && financeAfter(id).bookingId == id
+        && guardAdvanced(id);
+      allow update: if isActiveUser()
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.salesId == resource.data.salesId
+        && request.resource.data.salesName == resource.data.salesName
+        && request.resource.data.revision is int
+        && request.resource.data.revision == resource.data.revision + 1
+        && request.resource.data.updatedAt == request.time
+        && (
+          ((profile().role == 'admin' || (profile().role == 'operations' && resource.data.assignedOperationsId == request.auth.uid))
+            && resource.data.status != 'cancelled'
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'statusTimes', 'operationsNotes', 'updatedAt', 'revision'])
+            && text(request.resource.data.operationsNotes, 2000)
+            && legalProgress(resource.data, request.resource.data))
+          || ((profile().role == 'admin' || (profile().role == 'sales' && resource.data.salesId == request.auth.uid))
+            && request.resource.data.status == 'cancelled'
+            && resource.data.status in ['confirmed', 'picked_up', 'setup', 'live']
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'statusTimes', 'cancelReason', 'updatedAt', 'revision'])
+            && text(request.resource.data.cancelReason, 500) && request.resource.data.cancelReason.size() >= 3
+            && legalManagedStatus(resource.data, request.resource.data) && guardAdvanced(id))
+          || ((profile().role == 'admin' || (profile().role == 'sales' && resource.data.salesId == request.auth.uid))
+            && validBooking(request.resource.data)
+            && validAssignment(request.resource.data)
+            && (profile().role == 'admin' || request.resource.data.operationsNotes == resource.data.operationsNotes)
+            && (profile().role == 'admin' || request.resource.data.status == resource.data.status || request.resource.data.status == 'cancelled')
+            && legalManagedStatus(resource.data, request.resource.data)
+            && (request.resource.data.status == 'cancelled' || request.resource.data.cancelReason == resource.data.cancelReason)
+            && guardAdvanced(id))
+        );
+      allow delete: if false;
+    }
+    match /booking_finances/{id} {
+      allow read: if hasRole('admin') || (hasRole('sales') && resource.data.salesId == request.auth.uid);
+      allow create: if ownsBooking(id) && validFinance(request.resource.data, id)
+        && request.resource.data.createdAt == request.time && request.resource.data.revision == 1;
+      allow update: if ownsBooking(id) && validFinance(request.resource.data, id)
+        && request.resource.data.salesId == resource.data.salesId
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.revision == resource.data.revision + 1;
+      // Operations cannot get, list, write, or delete a finance document, including by a known ID.
+      allow delete: if false;
+    }
+    match /booking_costs/{id} {
+      allow read: if hasRole('admin');
+      allow create, update: if hasRole('admin')
+        && request.resource.data.keys().hasAll(['bookingId', 'printEgp', 'transportEgp', 'miscEgp', 'operationsBonusEgp', 'notes', 'updatedAt'])
+        && request.resource.data.keys().hasOnly(['bookingId', 'printEgp', 'transportEgp', 'miscEgp', 'operationsBonusEgp', 'notes', 'updatedAt'])
+        && request.resource.data.bookingId == id && bookingAfter(id).salesId is string
+        && amount(request.resource.data.printEgp) && amount(request.resource.data.transportEgp)
+        && amount(request.resource.data.miscEgp) && amount(request.resource.data.operationsBonusEgp)
+        && text(request.resource.data.notes, 2000) && request.resource.data.updatedAt == request.time;
+      allow delete: if false;
+    }
+    match /sales_commissions/{id} {
+      allow read: if hasRole('admin') || (hasRole('sales') && resource.data.salesId == request.auth.uid);
+      allow create, update: if hasRole('admin')
+        && request.resource.data.keys().hasAll(['bookingId', 'salesId', 'amountEgp', 'notes', 'updatedAt'])
+        && request.resource.data.keys().hasOnly(['bookingId', 'salesId', 'amountEgp', 'notes', 'updatedAt'])
+        && request.resource.data.bookingId == id && request.resource.data.salesId == bookingAfter(id).salesId
+        && amount(request.resource.data.amountEgp) && text(request.resource.data.notes, 500)
+        && request.resource.data.updatedAt == request.time;
+      allow delete: if false;
+    }
+    match /{document=**} { allow read, write: if false; }
+  }
+}
