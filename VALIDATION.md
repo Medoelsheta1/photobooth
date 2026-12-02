@@ -1,25 +1,37 @@
-# Validation — 2 December 2026
+# Validation — 3 December 2026
 
-## Automated results
+**57 automated tests passed: 26 logic tests and 31 Firebase Emulator integration tests.**
 
-- **10/10 pure-logic tests passed:** Cairo conversion, DST boundaries, midnight rollover, both sides of buffer conflicts, exact-boundary acceptance, cancellation, phone normalization, safe map links, payments and profit.
-- **21/21 Firebase Emulator integration tests passed:** role reads and queries, Operations finance denial by known ID, Sales ownership, immediate deactivation, role escalation denial, staff profile provisioning, status transition/timestamp restrictions, operational field allowlists, payment arithmetic, deletion denial, atomic creation, concurrent conflicts, nonoverlapping concurrent saves, stale edits, actual edit/cancellation transactions and private cost/commission writes.
-- Production JavaScript files passed `node --check`; all local imports and HTML asset references resolve. Local asset paths are relative. No unfinished implementation markers were found.
-- SDK version `12.0.0` is pinned consistently; its official CDN endpoint was reachable during validation.
+## Logic
 
-## Interface checks
+- Existing Cairo time conversion, midnight rollover, DST boundaries, both sides of buffer conflicts, exact-boundary acceptance, cancellation, phone normalization, safe map links, customer payments and profit calculations.
+- Fixed package commissions with different amounts per employee; monthly salary once per month; per-event fee for completed events only; no earnings for confirmed, live or cancelled events.
+- Separate Operations bonuses; backward-compatible manual Sales overrides, including an explicit zero override; no duplicate commission expense.
+- Salary period start/end, no-event months, late-night event month attribution, missing package rates, extra hours, signed adjustments and nonnegative totals.
+- Historical approved salary snapshots remain authoritative when current rates change; company profit includes salaries, event fees, commissions and bonuses once. Partial-date/source reports show full monthly salary costs explicitly.
 
-Browser checks used a separate, temporary in-memory fixture; no test data or mock SDK is included in this source folder.
+## Firestore and real application transactions
 
-- Reviewed the Arabic RTL sign-in and desktop dashboard visually.
-- Created a 22:00 booking of four hours, checked 02:00 next-day end and 04:00 release after buffer, then saved it in the UI fixture.
-- Checked deposit/remaining totals and the financial dashboard.
-- Reviewed Operations at a 390px viewport, with the mobile bottom navigation.
-- Advanced an assigned event from confirmed to picked up, verified the next action, and saved an Operations note.
-- Confirmed the Operations details interface contains no pricing/payment section. Database denial is separately tested with the real emulator rules.
+- Existing authentication/role boundaries, Operations customer-finance denial by known ID, Sales ownership, deactivation, role escalation denial, staff profile provisioning, strict status transitions, timestamp restrictions, operational field allowlists and payment validation.
+- Existing atomic booking creation, simultaneous conflicting and nonconflicting bookings, stale edits, cancellation, private event costs and duplicate stage-tap protection.
+- Admin-only salary-plan creation and updates; employees can read only their own plan and approved statements. Employees cannot raise their salary, approve a payslip, mark one paid, or read colleagues' pay. Inactive/unprovisioned users are blocked.
+- Optimistic plan revisions, actual statement approval and payment-record transactions, no company finance fields in employee statements, stale approval/payment rejection, explicit unpaid regeneration and immutable paid history.
+- Regression: an already-paid statement remains viewable if a subsequent pay cut would make an old deduction produce a negative new estimate.
 
-## Owner setup still required
+## Browser checks
 
-No live Firebase project, staff Auth credentials or GitHub repository was supplied. Therefore production authentication, password-reset delivery, live project configuration and actual GitHub Pages deployment have not been run. Follow README, then perform its first-use checks in your configured project.
+Browser checks used an isolated synthetic data fixture. The fixture SDK and its test data are excluded from the downloadable source.
 
-The README explains two architectural limits of the requested client-only Spark setup: raw Auth signup cannot be disabled while using client SDK staff creation, and hostile authorized writers require a trusted backend for database-level arbitrary interval exclusion. The app denies all unprovisioned accounts and coordinates legitimate simultaneous scheduling transactions. Costs and commissions use additional private collections to preserve Firestore document-level privacy.
+- Opened the Admin salary dashboard and confirmed separate monthly and per-event employees.
+- Changed a package-specific employee commission and verified the recalculated completed-event total.
+- Approved an employee statement with an explicit monthly adjustment and recorded the synthetic payment after confirmation.
+- Opened the Operations salary page at a 390px viewport; confirmed its own paid breakdown, package commission rates, notes and payment status. Page content did not overflow the viewport.
+- The underlying booking/customer finance rules remain denied for Operations despite the new own-salary read permission.
+
+All production JavaScript was syntax-checked. Local imports/assets and relative repository-subpath paths were verified. No production framework, Node build step, Cloud Functions or Firebase Storage was added.
+
+## Deployment boundary
+
+The update was not deployed to the owner's live Firebase project or GitHub repository. Follow `UPDATE_PAYROLL.md`: publish the new rules first, preserve the existing `js/firebase-config.js`, then upload the new source files. Existing records need no destructive migration. Use the README's live account checks after deployment.
+
+The README retains the original client-only architecture limits around raw Auth signup and scheduling enforcement against deliberately modified authorized clients. Salary approval is an Admin-reviewed client operation, not an unattended server payroll job. Paid snapshots do not recalculate automatically; later discrepancies require an explicit subsequent adjustment.

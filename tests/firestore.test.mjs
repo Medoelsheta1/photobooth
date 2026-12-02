@@ -6,6 +6,9 @@ import { doc, collection, getDoc, getDocs, setDoc, updateDoc, deleteDoc, writeBa
 import { store, saveBooking, advanceBooking, cancelBooking, saveCosts } from '../js/store.js';
 import { useTestDatabase } from '../js/firebase-config.js';
 import { bookingWindow } from '../js/utils.js';
+import { savePayPlan, approvePayroll, markPayrollPaid } from '../js/payroll-store.js';
+import { calculatePayroll, payrollSourceKey, statementId } from '../js/compensation.js';
+import { draftForEmployee, employeePayrollView } from '../js/payroll.js';
 
 setLogLevel('silent');
 Object.defineProperty(globalThis,'navigator',{value:{onLine:true},configurable:true});
@@ -40,7 +43,7 @@ beforeEach(async()=>{
   });
   store.user={uid:'salesA'};store.profile=profiles.salesA;useTestDatabase(dbFor('salesA'));
 });
-after(async()=>{await env.cleanup();});
+after(async()=>{await env?.cleanup();});
 
 test('anonymous users cannot read bookings, users or prices',async()=>{
   const db=env.unauthenticatedContext().firestore();
@@ -151,4 +154,102 @@ test('duplicate status taps advance only once, including transactional retries',
   const result=await Promise.allSettled([advanceBooking('a','confirmed'),advanceBooking('a','confirmed')]);
   assert.equal(result.filter(r=>r.status==='fulfilled').length,1);
   assert.equal((await getDoc(doc(dbFor('opsA'),'bookings','a'))).data().status,'picked_up');
+});
+
+function payPlanValues(extra={}) {
+  return {salaryType:'monthly',baseAmountEgp:3000,startMonth:'2026-12',endMonth:'',enabled:true,
+    packageRates:{p:200},packageLabels:{p:{name:'أربع ساعات',hours:4}},notes:'أجر الموظف',...extra};
+}
+function adminSession(){store.user={uid:'admin'};store.profile=profiles.admin;useTestDatabase(dbFor('admin'));}
+async function payrollDraft(uid='salesA') {
+  const db=dbFor('admin');const plan=(await getDoc(doc(db,'employee_pay_plans',uid))).data();
+  const toMap=s=>new Map(s.docs.map(d=>[d.id,{id:d.id,...d.data()}]));
+  const [b,c,s]=await Promise.all([getDocs(collection(db,'bookings')),getDocs(collection(db,'booking_costs')),getDocs(collection(db,'sales_commissions'))]);
+  return calculatePayroll(uid,profiles[uid],plan,'2026-12',toMap(b).values(),toMap(c),toMap(s));
+}
+async function setupPayroll(uid='salesA',extra={}) {
+  adminSession();await savePayPlan(uid,payPlanValues(extra));
+  await env.withSecurityRulesDisabled(ctx=>updateDoc(doc(ctx.firestore(),'bookings','a'),{status:'done','statusTimes.done':sampleTime}));
+  return payrollDraft(uid);
+}
+test('Admin creates a private salary plan and each employee reads only their own plan',async()=>{
+  adminSession();await savePayPlan('salesA',payPlanValues());await savePayPlan('opsA',payPlanValues({salaryType:'per_event',baseAmountEgp:250}));
+  await assertSucceeds(getDoc(doc(dbFor('opsA'),'employee_pay_plans','opsA')));
+  await assertFails(getDoc(doc(dbFor('opsA'),'employee_pay_plans','salesA')));
+  await assertFails(getDoc(doc(dbFor('salesA'),'employee_pay_plans','opsA')));
+  await assertFails(getDocs(collection(dbFor('opsA'),'employee_pay_plans')));
+  await assertSucceeds(getDoc(doc(dbFor('opsB'),'employee_pay_plans','opsB')));
+});
+test('employees cannot create, edit or delete any salary plan, including their own',async()=>{
+  adminSession();await savePayPlan('opsA',payPlanValues({salaryType:'per_event',baseAmountEgp:250}));
+  const own=doc(dbFor('opsA'),'employee_pay_plans','opsA');await assertFails(updateDoc(own,{baseAmountEgp:999999,updatedAt:serverTimestamp(),revision:2}));
+  await assertFails(deleteDoc(own));await assertFails(setDoc(doc(dbFor('salesB'),'employee_pay_plans','salesB'),payPlanValues()));
+  await assertFails(deleteDoc(doc(dbFor('admin'),'employee_pay_plans','opsA')));
+});
+test('optimistic salary plan revision prevents concurrent edits from overwriting one another',async()=>{
+  adminSession();await savePayPlan('salesA',payPlanValues());
+  await assert.rejects(savePayPlan('salesA',payPlanValues({baseAmountEgp:4000}),0),/جلسة أخرى/);
+  await savePayPlan('salesA',payPlanValues({baseAmountEgp:4000}),1);
+  assert.equal((await getDoc(doc(dbFor('admin'),'employee_pay_plans','salesA'))).data().baseAmountEgp,4000);
+});
+test('actual app approves a monthly statement containing only the owner employee earnings',async()=>{
+  const draft=await setupPayroll('opsA',{salaryType:'per_event',baseAmountEgp:250});
+  await approvePayroll('opsA','2026-12',0,'صرف الشهر',0,payrollSourceKey(draft));
+  const record=(await assertSucceeds(getDoc(doc(dbFor('opsA'),'employee_payroll',statementId('opsA','2026-12'))))).data();
+  assert.equal(record.totalEgp,600);assert.equal(record.eventsCount,1);assert.equal(record.commissionEgp,200);assert.equal(record.bonusEgp,150);
+  for(const field of ['totalPriceEgp','depositEgp','transportFeeEgp','printEgp','salesCommissionEgp'])assert.equal(JSON.stringify(record).includes(field),false);
+  await assertFails(getDoc(doc(dbFor('salesA'),'employee_payroll',statementId('opsA','2026-12'))));
+  const own=await assertSucceeds(getDocs(query(collection(dbFor('opsA'),'employee_payroll'),where('employeeId','==','opsA'))));assert.equal(own.size,1);
+  await assertFails(getDocs(collection(dbFor('opsA'),'employee_payroll')));
+  await assertFails(getDoc(doc(dbFor('opsA'),'booking_finances','a')));
+});
+test('employees cannot create their own approved payslip or mark it paid',async()=>{
+  const draft=await setupPayroll();await approvePayroll('salesA','2026-12',0,'',0,payrollSourceKey(draft));
+  const own=doc(dbFor('salesA'),'employee_payroll',statementId('salesA','2026-12'));
+  await assertFails(updateDoc(own,{status:'paid',paidAt:serverTimestamp(),paidBy:'salesA',paymentMethod:'cash',updatedAt:serverTimestamp(),revision:2}));
+  await assertFails(setDoc(doc(dbFor('opsA'),'employee_payroll',statementId('opsA','2026-12')),{...draft,employeeId:'opsA'}));
+});
+test('Admin marks a reviewed statement paid once; its financial history is then immutable',async()=>{
+  const draft=await setupPayroll();await approvePayroll('salesA','2026-12',100,'بدل إضافي',0,payrollSourceKey(draft));
+  await markPayrollPaid('salesA','2026-12','cash','',1);
+  const ref=doc(dbFor('admin'),'employee_payroll',statementId('salesA','2026-12'));const paid=(await getDoc(ref)).data();
+  assert.equal(paid.status,'paid');assert.equal(paid.totalEgp,3200);
+  await assertFails(updateDoc(ref,{notes:'إعادة كتابة التاريخ',updatedAt:serverTimestamp(),revision:3}));
+  await assertFails(deleteDoc(ref));await assert.rejects(markPayrollPaid('salesA','2026-12','cash','',2));
+  await assert.rejects(approvePayroll('salesA','2026-12',0,'',2,payrollSourceKey(draft)),/المصروف ثابت/);
+});
+test('changed rates reject stale approval and reject paying an outdated approved statement',async()=>{
+  const draft=await setupPayroll();
+  await savePayPlan('salesA',payPlanValues({baseAmountEgp:3500}),1);
+  await assert.rejects(approvePayroll('salesA','2026-12',0,'',0,payrollSourceKey(draft)),/تغيرت/);
+  const fresh=await payrollDraft();await approvePayroll('salesA','2026-12',0,'',0,payrollSourceKey(fresh));
+  await savePayPlan('salesA',payPlanValues({baseAmountEgp:4000}),2);
+  await assert.rejects(markPayrollPaid('salesA','2026-12','cash','',1),/تغيرت/);
+});
+test('changed event completion prevents paying a stale statement and allows explicit unpaid regeneration',async()=>{
+  const draft=await setupPayroll();await approvePayroll('salesA','2026-12',0,'',0,payrollSourceKey(draft));
+  await env.withSecurityRulesDisabled(ctx=>updateDoc(doc(ctx.firestore(),'bookings','b'),{status:'done',salesId:'salesA',salesName:'Sales A'}));
+  await assert.rejects(markPayrollPaid('salesA','2026-12','cash','',1),/تغيرت/);
+  const fresh=await payrollDraft();await approvePayroll('salesA','2026-12',0,'إعادة احتساب',1,payrollSourceKey(fresh));
+  assert.equal((await getDoc(doc(dbFor('admin'),'employee_payroll',statementId('salesA','2026-12')))).data().eventsCount,2);
+});
+test('inactive and unprovisioned accounts cannot read private salary records',async()=>{
+  adminSession();await savePayPlan('inactive',payPlanValues());
+  await assertFails(getDoc(doc(dbFor('inactive'),'employee_pay_plans','inactive')));
+  await assertFails(getDoc(doc(dbFor('outsider'),'employee_pay_plans','salesA')));
+  await assertFails(getDocs(collection(dbFor('inactive'),'employee_payroll')));
+});
+test('a paid salary remains viewable after a later pay cut even when its former deduction would make a new estimate negative',async()=>{
+  const draft=await setupPayroll();await approvePayroll('salesA','2026-12',-2000,'خصم سابق',0,payrollSourceKey(draft));
+  await markPayrollPaid('salesA','2026-12','cash','',1);
+  await savePayPlan('salesA',payPlanValues({baseAmountEgp:500}),1);
+  const db=dbFor('admin');const saved=(await getDoc(doc(db,'employee_payroll',statementId('salesA','2026-12')))).data();
+  const newPlan=(await getDoc(doc(db,'employee_pay_plans','salesA'))).data();
+  store.user={uid:'salesA'};store.profile=profiles.salesA;store.staff=new Map();
+  store.bookings=new Map([['a',{id:'a',...operational({status:'done'})}]]);
+  store.costs=new Map();store.commissions=new Map([['a',{amountEgp:100}]]);
+  store.payPlans=new Map([['salesA',newPlan]]);store.payroll=new Map([[statementId('salesA','2026-12'),saved]]);
+  assert.equal(draftForEmployee('salesA','2026-12').invalidAdjustment,true);
+  assert.doesNotThrow(()=>employeePayrollView());assert.match(employeePayrollView(),/تم تسجيل الصرف/);
+  assert.equal(saved.totalEgp,1100);
 });

@@ -8,7 +8,7 @@ import { findConflicts, conflictMessage, nextStage, financialTotals, normalizeEg
 
 export const store = {
   user: null, profile: null, bookings: new Map(), finances: new Map(), costs: new Map(),
-  commissions: new Map(), staff: new Map(), packages: new Map(),
+  commissions: new Map(), staff: new Map(), packages: new Map(), payPlans: new Map(), payroll: new Map(),
   settings: { businessName: 'Memories Photobooth', defaultBufferHours: 2, timezone: 'Africa/Cairo' },
   loaded: new Set(), errors: new Map(), fromCache: new Map()
 };
@@ -17,7 +17,7 @@ let onChange = () => {}; let onError = () => {};
 export function configureStore(change, error) { onChange = change; onError = error; }
 export function stopStore() {
   generation++; subscriptions.forEach(unsubscribe => unsubscribe()); subscriptions = [];
-  for (const key of ['bookings', 'finances', 'costs', 'commissions', 'staff', 'packages']) store[key].clear();
+  for (const key of ['bookings', 'finances', 'costs', 'commissions', 'staff', 'packages', 'payPlans', 'payroll']) store[key].clear();
   store.loaded.clear(); store.errors.clear(); store.fromCache.clear();
   store.settings = { businessName: 'Memories Photobooth', defaultBufferHours: 2, timezone: 'Africa/Cairo' };
   store.user = null; store.profile = null;
@@ -26,7 +26,8 @@ function listen(key, target, isDocument = false) {
   const token = generation;
   subscriptions.push(onSnapshot(target, { includeMetadataChanges: true }, snapshot => {
     if (token !== generation) return;
-    if (isDocument) { if (snapshot.exists()) store[key] = snapshot.data(); }
+    if (isDocument === 'map') store[key] = new Map(snapshot.exists() ? [[snapshot.id, { id: snapshot.id, ...snapshot.data() }]] : []);
+    else if (isDocument) { if (snapshot.exists()) store[key] = snapshot.data(); }
     else store[key] = new Map(snapshot.docs.map(d => [d.id, { id: d.id, ...d.data() }]));
     store.fromCache.set(key, snapshot.metadata.fromCache);
     if (!snapshot.metadata.fromCache) store.loaded.add(key);
@@ -40,6 +41,8 @@ export function startStore(user, profile) {
   stopStore(); store.user = user; store.profile = profile;
   listen('settings', doc(db, 'settings', 'general'), true);
   const role = profile.role;
+  listen('payPlans', role === 'admin' ? collection(db, 'employee_pay_plans') : doc(db, 'employee_pay_plans', user.uid), role === 'admin' ? false : 'map');
+  listen('payroll', role === 'admin' ? collection(db, 'employee_payroll') : query(collection(db, 'employee_payroll'), where('employeeId', '==', user.uid)));
   listen('bookings', role === 'operations' ? query(collection(db, 'bookings'), where('assignedOperationsId', '==', user.uid)) : collection(db, 'bookings'));
   if (role === 'operations') return;
   listen('finances', role === 'sales' ? query(collection(db, 'booking_finances'), where('salesId', '==', user.uid)) : collection(db, 'booking_finances'));
@@ -52,7 +55,7 @@ export function isOwner(booking) { return store.profile?.role === 'admin' || boo
 export function canOperate(booking) { return store.profile?.role === 'admin' || (store.profile?.role === 'operations' && booking.assignedOperationsId === store.user.uid); }
 export function dataReady() {
   const required = store.profile?.role === 'operations' ? ['bookings', 'settings'] : store.profile?.role === 'admin' ? ['bookings', 'settings', 'finances', 'commissions', 'costs', 'staff', 'packages'] : ['bookings', 'settings', 'finances', 'commissions', 'staff', 'packages'];
-  return required.every(key => store.loaded.has(key));
+  return [...required, 'payPlans', 'payroll'].every(key => store.loaded.has(key));
 }
 function requireOnline() { if (!navigator.onLine) throw new Error('لا يوجد اتصال بالإنترنت. اتصل بالإنترنت ثم أعد المحاولة.'); }
 const revisionOf = snapshot => snapshot.exists() ? snapshot.data().revision : 0;
@@ -163,7 +166,7 @@ export async function saveCosts(id, values, expectedCosts, expectedCommission) {
     const stamp = snapshot => snapshot.exists() ? toMillis(snapshot.data().updatedAt) : 0;
     if (stamp(currentCosts) !== (expectedCosts || 0) || stamp(currentCommission) !== (expectedCommission || 0)) throw new Error('تغيرت المصروفات من جهاز آخر. افتح النافذة من جديد.');
     tx.set(costRef, { bookingId: id, printEgp: values.printEgp, transportEgp: values.transportEgp, miscEgp: values.miscEgp, operationsBonusEgp: values.operationsBonusEgp, notes: values.notes, updatedAt: serverTimestamp() });
-    tx.set(commissionRef, { bookingId: id, salesId: b.salesId, amountEgp: values.salesCommissionEgp, notes: values.commissionNotes, updatedAt: serverTimestamp() });
+    tx.set(commissionRef, { bookingId: id, salesId: b.salesId, amountEgp: values.salesCommissionEgp, overridePackageCommission: values.overridePackageCommission ?? values.salesCommissionEgp > 0, notes: values.commissionNotes, updatedAt: serverTimestamp() });
   });
 }
 export async function createStaff(values) {

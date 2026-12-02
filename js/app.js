@@ -5,12 +5,13 @@ import { $, icon, toast, showError, friendlyError, busy, initDialogs, closeModal
 import { openBookingForm, openBookingDetails } from './bookings.js';
 import { filters, overviewView, bookingsView, scheduleView, analyticsView, commissionsView, operationsView, managementView } from './views.js';
 import { teamView, packagesView, settingsView, bindSettings, openStaffForm, confirmToggleStaff, openPackageForm, confirmRemovePackage, openCostsForm } from './admin.js';
+import { adminPayrollView, employeePayrollView, openPayPlanForm, openPayrollReview, handlePayrollFilter } from './payroll.js';
 import { escapeHTML as e, ROLES, dateKey, dateLabel, monthRange, addDays, countdown } from './utils.js';
 
 const managerPages = { overview:'نظرة عامة',bookings:'الحجوزات',schedule:'جدول الجهاز' };
-const adminPages = { ...managerPages,analytics:'الإيرادات والأرباح',team:'الفريق',packages:'الباكدجات',settings:'الإعدادات',management:'الإدارة' };
-const salesPages = { ...managerPages,bookings:'حجوزاتي',commissions:'عمولاتي' };
-const opsPages = { today:'حجوزات اليوم',upcoming:'الحجوزات القادمة',completed:'السجل المكتمل' };
+const adminPages = { ...managerPages,analytics:'الإيرادات والأرباح',payroll:'الرواتب والعمولات',team:'الفريق',packages:'الباكدجات',settings:'الإعدادات',management:'الإدارة' };
+const salesPages = { ...managerPages,bookings:'حجوزاتي',commissions:'راتبي وعمولاتي' };
+const opsPages = { today:'حجوزات اليوم',upcoming:'الحجوزات القادمة',completed:'السجل المكتمل',salary:'راتبي وعمولاتي' };
 let route = ''; let profileUnsubscribe = null; let authGeneration = 0; let pendingRender = false;
 let lastErrorTime = 0; let profileReady = false; let currentUid = '';
 function pages() { return store.profile?.role === 'admin' ? adminPages : store.profile?.role === 'sales' ? salesPages : opsPages; }
@@ -37,7 +38,7 @@ function renderNavigation() {
   $('#desktop-nav').innerHTML = keys.map(navLink).join('');
   const mobile = role === 'admin' ? ['overview','bookings','schedule','analytics','management'] : keys;
   $('#mobile-nav').innerHTML = mobile.map(navLink).join('');
-  if (role === 'admin' && ['team','packages','settings'].includes(route)) $('#mobile-nav a[href="#management"]')?.classList.add('active');
+  if (role === 'admin' && ['team','packages','settings','payroll'].includes(route)) $('#mobile-nav a[href="#management"]')?.classList.add('active');
   $('#profile-name').textContent = store.profile.name; $('#profile-role').textContent = ROLES[role]; $('#profile-avatar').textContent = store.profile.name.slice(0,1);
   $('#business-label').textContent = store.settings.businessName;
   $('#new-booking-button').hidden = role === 'operations'; $('#page-title').textContent = allowed[route];
@@ -61,7 +62,7 @@ function render() {
   if (store.errors.size) content = '<section class="card"><div class="notice danger">تعذر تحميل بيانات الصفحة بأمان. راجع رسالة الاتصال أعلاه.</div><div class="form-actions"><button class="button secondary" data-action="reload">إعادة المحاولة</button></div></section>';
   else if (!dataReady()) content = loader();
   else {
-    const renderers = {overview:overviewView,bookings:bookingsView,schedule:scheduleView,analytics:analyticsView,commissions:commissionsView,team:teamView,packages:packagesView,settings:settingsView,management:managementView,today:()=>operationsView('today'),upcoming:()=>operationsView('upcoming'),completed:()=>operationsView('completed')};
+    const renderers = {overview:overviewView,bookings:bookingsView,schedule:scheduleView,analytics:analyticsView,commissions:employeePayrollView,salary:employeePayrollView,payroll:adminPayrollView,team:teamView,packages:packagesView,settings:settingsView,management:managementView,today:()=>operationsView('today'),upcoming:()=>operationsView('upcoming'),completed:()=>operationsView('completed')};
     content = renderers[route]();
   }
   renderPreservingFocus($('#screen-content'),content);
@@ -154,6 +155,8 @@ document.addEventListener('click',async event=>{
       case 'previous-day': filters.schedule.day=addDays(filters.schedule.day,-1);scheduleRender();break;
       case 'next-day': filters.schedule.day=addDays(filters.schedule.day,1);scheduleRender();break;
       case 'new-staff': if(store.profile.role==='admin') openStaffForm();break;
+      case 'pay-plan': if(store.profile.role==='admin') openPayPlanForm(id);break;
+      case 'payroll-review': if(store.profile.role==='admin') openPayrollReview(id);break;
       case 'edit-staff': if(store.profile.role==='admin') openStaffForm(id);break;
       case 'toggle-staff': if(store.profile.role==='admin') await confirmToggleStaff(id);break;
       case 'new-package': if(store.profile.role==='admin') openPackageForm();break;
@@ -163,6 +166,7 @@ document.addEventListener('click',async event=>{
   } catch(error) {showError(error);}
 });
 function handleFilter(event) {
+  if(handlePayrollFilter(event)){scheduleRender();return;}
   const input=event.target; const name=input.dataset.filter; if(!name) return;
   if(event.type==='input' && input.type!=='search') return;
   const group=input.closest('[data-filter-group]')?.dataset.filterGroup; if(!group) return;

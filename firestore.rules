@@ -225,10 +225,77 @@ service cloud.firestore {
       allow read: if hasRole('admin') || (hasRole('sales') && resource.data.salesId == request.auth.uid);
       allow create, update: if hasRole('admin')
         && request.resource.data.keys().hasAll(['bookingId', 'salesId', 'amountEgp', 'notes', 'updatedAt'])
-        && request.resource.data.keys().hasOnly(['bookingId', 'salesId', 'amountEgp', 'notes', 'updatedAt'])
+        && request.resource.data.keys().hasOnly(['bookingId', 'salesId', 'amountEgp', 'overridePackageCommission', 'notes', 'updatedAt'])
         && request.resource.data.bookingId == id && request.resource.data.salesId == bookingAfter(id).salesId
         && amount(request.resource.data.amountEgp) && text(request.resource.data.notes, 500)
+        && (!('overridePackageCommission' in request.resource.data) || request.resource.data.overridePackageCommission is bool)
         && request.resource.data.updatedAt == request.time;
+      allow delete: if false;
+    }
+    function validPayPlan(d, uid) {
+      return d.keys().hasOnly(['employeeId', 'employeeName', 'salaryType', 'baseAmountEgp', 'startMonth', 'endMonth', 'enabled',
+          'packageRates', 'packageLabels', 'notes', 'revision', 'updatedAt', 'updatedBy'])
+        && d.employeeId == uid && text(d.employeeName, 100)
+        && d.employeeName == get(/databases/$(database)/documents/users/$(uid)).data.name
+        && d.salaryType in ['monthly', 'per_event'] && amount(d.baseAmountEgp)
+        && d.startMonth is string && d.startMonth.matches('^20[0-9]{2}-(0[1-9]|1[0-2])$')
+        && d.endMonth is string && (d.endMonth == '' || (d.endMonth.matches('^20[0-9]{2}-(0[1-9]|1[0-2])$') && d.endMonth >= d.startMonth))
+        && d.enabled is bool && d.packageRates is map && d.packageRates.size() <= 500
+        && d.packageLabels is map && d.packageLabels.size() == d.packageRates.size()
+        && d.packageLabels.keys().hasAll(d.packageRates.keys())
+        && text(d.notes, 1000) && d.revision is int && d.revision > 0
+        && d.updatedAt == request.time && d.updatedBy == request.auth.uid;
+    }
+    match /employee_pay_plans/{uid} {
+      // A private plan contains employee pay rates, never package selling prices.
+      allow get: if isActiveUser() && (profile().role == 'admin' || request.auth.uid == uid);
+      allow list: if hasRole('admin');
+      allow create: if hasRole('admin') && validPayPlan(request.resource.data, uid) && request.resource.data.revision == 1;
+      allow update: if hasRole('admin') && validPayPlan(request.resource.data, uid)
+        && request.resource.data.revision == resource.data.revision + 1;
+      allow delete: if false;
+    }
+    function payrollAmount(value) { return value is number && value >= 0 && value <= 100000000; }
+    function validPayroll(d, id) {
+      return d.keys().hasOnly(['employeeId', 'employeeName', 'month', 'currency', 'salaryType', 'baseSalaryEgp', 'eventPayEgp',
+          'commissionEgp', 'bonusEgp', 'adjustmentEgp', 'totalEgp', 'eventsCount', 'entries', 'notes', 'planRevision', 'sourceKey',
+          'status', 'approvedAt', 'approvedBy', 'paidAt', 'paidBy', 'paymentMethod', 'paymentReference', 'revision', 'createdAt', 'updatedAt'])
+        && text(d.employeeId, 128) && text(d.employeeName, 100)
+        && d.month is string && d.month.matches('^20[0-9]{2}-(0[1-9]|1[0-2])$')
+        && id == d.employeeId + '__' + d.month && d.currency == 'EGP'
+        && d.salaryType in ['monthly', 'per_event'] && payrollAmount(d.baseSalaryEgp) && payrollAmount(d.eventPayEgp)
+        && (d.salaryType != 'monthly' || d.eventPayEgp == 0)
+        && (d.salaryType != 'per_event' || d.baseSalaryEgp == 0)
+        && payrollAmount(d.commissionEgp) && payrollAmount(d.bonusEgp)
+        && d.adjustmentEgp is number && d.adjustmentEgp >= -100000000 && d.adjustmentEgp <= 100000000
+        && payrollAmount(d.totalEgp)
+        && d.totalEgp >= d.baseSalaryEgp + d.eventPayEgp + d.commissionEgp + d.bonusEgp + d.adjustmentEgp - 0.005
+        && d.totalEgp <= d.baseSalaryEgp + d.eventPayEgp + d.commissionEgp + d.bonusEgp + d.adjustmentEgp + 0.005
+        && d.entries is list && d.entries.size() <= 1000 && d.eventsCount is int && d.eventsCount == d.entries.size()
+        && text(d.notes, 1000) && d.planRevision is int && d.planRevision > 0 && text(d.sourceKey, 250000)
+        && d.status in ['approved', 'paid'] && d.approvedAt is timestamp && text(d.approvedBy, 128)
+        && text(d.paidBy, 128) && text(d.paymentReference, 200)
+        && ((d.status == 'approved' && d.paidAt == null && d.paidBy == '' && d.paymentMethod == '' && d.paymentReference == '')
+          || (d.status == 'paid' && d.paidAt is timestamp && paidMethod(d.paymentMethod)
+            && (d.paymentMethod == 'cash' || d.paymentReference.size() > 0)))
+        && d.revision is int && d.revision > 0 && d.createdAt is timestamp && d.updatedAt == request.time;
+    }
+    match /employee_payroll/{id} {
+      // Owners see only their own earnings. Entry construction is Admin-only;
+      // the application whitelists employee amounts and no company finance data.
+      allow read: if isActiveUser() && (profile().role == 'admin' || resource.data.employeeId == request.auth.uid);
+      allow create: if hasRole('admin') && validPayroll(request.resource.data, id)
+        && request.resource.data.status == 'approved' && request.resource.data.revision == 1
+        && request.resource.data.approvedAt == request.time && request.resource.data.approvedBy == request.auth.uid
+        && request.resource.data.createdAt == request.time;
+      allow update: if hasRole('admin') && resource.data.status == 'approved'
+        && request.resource.data.employeeId == resource.data.employeeId && request.resource.data.month == resource.data.month
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.revision == resource.data.revision + 1
+        && validPayroll(request.resource.data, id)
+        && ((request.resource.data.status == 'approved' && request.resource.data.approvedAt == request.time && request.resource.data.approvedBy == request.auth.uid)
+          || (request.resource.data.status == 'paid' && request.resource.data.paidAt == request.time && request.resource.data.paidBy == request.auth.uid
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'paidAt', 'paidBy', 'paymentMethod', 'paymentReference', 'updatedAt', 'revision'])));
       allow delete: if false;
     }
     match /{document=**} { allow read, write: if false; }

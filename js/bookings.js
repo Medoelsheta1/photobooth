@@ -1,3 +1,4 @@
+import { eventEarnings, statementId } from './compensation.js';
 import { store, isOwner, canOperate, saveBooking, saveOperationsNote } from './store.js';
 import { $, options, openModal, closeModal, setModalSaving, busy, toast, showError } from './ui.js';
 import {
@@ -135,6 +136,8 @@ function financeHTML(f) {
 export function openBookingDetails(id) {
   const b = store.bookings.get(id); if (!b) return;
   const isOps = store.profile.role === 'operations'; let mapsUrl;
+  const ownStatement=store.payroll.get(statementId(store.user.uid,b.eventDate.slice(0,7)));
+  const myCommission=ownStatement?.entries.find(row=>row.bookingId===id)?.commissionEgp ?? eventEarnings(b,store.user.uid,store.payPlans.get(store.user.uid),store.costs,store.commissions).commissionEgp;
   try { mapsUrl = safeMapsUrl(b.mapsUrl, `${b.venueName} ${b.address}`); } catch { mapsUrl = safeMapsUrl('', `${b.venueName} ${b.address}`); }
   const detail = `<div class="section-heading"><div>${statusBadge(b.status)} ${!b.assignedOperationsId && !['cancelled','done'].includes(b.status) ? '<span class="badge warning">غير معين بعد</span>' : ''}</div><span class="muted">${e(EVENTS[b.eventType])}</span></div>
     <div class="detail-actions"><a class="button soft" href="tel:${e(b.phone)}">اتصال بالعميل</a><a class="button soft" href="${e(whatsappLink(b.whatsapp))}" target="_blank" rel="noopener noreferrer">واتساب</a><a class="button secondary" href="${e(mapsUrl)}" target="_blank" rel="noopener noreferrer">فتح اللوكيشن</a></div>
@@ -142,7 +145,7 @@ export function openBookingDetails(id) {
     ${b.setupNotes ? `<h3>ملاحظات التجهيز</h3><p class="note-block">${e(b.setupNotes)}</p>` : ''}${b.operationalAddons ? `<h3>الإضافات المطلوب تنفيذها</h3><p class="note-block">${e(b.operationalAddons)}</p>` : ''}
     <hr><div id="detail-progress">${progressHTML(b)}</div><div id="detail-next"></div>
     ${canOperate(b) && b.status !== 'cancelled' ? `<form id="operations-note-form"><label>ملاحظات الأوبريشن<textarea name="operationsNote" rows="3" maxlength="2000">${e(b.operationsNotes)}</textarea></label><div class="form-actions"><button class="button soft" type="submit">حفظ الملاحظة</button></div></form>` : b.operationsNotes ? `<h3>ملاحظات الأوبريشن</h3><p class="note-block">${e(b.operationsNotes)}</p>` : ''}
-    ${!isOps ? `<hr><div id="detail-finance">${financeHTML(store.finances.get(id))}</div>${store.profile.role === 'sales' && b.salesId === store.user.uid ? `<p class="note-block">عمولة المبيعات المخصصة لك: ${e(money(store.commissions.get(id)?.amountEgp || 0))}</p>` : ''}<div class="form-actions">${isOwner(b) && b.status !== 'cancelled' ? `<button class="button primary" data-action="edit-booking" data-id="${e(id)}">تعديل الحجز والتحصيل</button>` : ''}${store.profile.role === 'admin' ? `<button class="button secondary" data-action="costs" data-id="${e(id)}">مصروفات وعمولات</button>` : ''}${isOwner(b) && !['done','cancelled'].includes(b.status) ? `<button class="button danger" data-action="cancel-booking" data-id="${e(id)}">إلغاء الحجز</button>` : ''}</div>` : ''}`;
+    ${!isOps ? `<hr><div id="detail-finance">${financeHTML(store.finances.get(id))}</div>${store.profile.role === 'sales' && b.salesId === store.user.uid ? `<p class="note-block">عمولة هذا الإيفنت المكتمل: ${e(money(myCommission))} · <a href="#commissions" data-action="close-modal">راتبي وعمولاتي</a>${b.status==='done'?'':' (تستحق بعد انتهاء الإيفنت)'}</p>` : ''}<div class="form-actions">${isOwner(b) && b.status !== 'cancelled' ? `<button class="button primary" data-action="edit-booking" data-id="${e(id)}">تعديل الحجز والتحصيل</button>` : ''}${store.profile.role === 'admin' ? `<button class="button secondary" data-action="costs" data-id="${e(id)}">مصروفات وعمولات</button>` : ''}${isOwner(b) && !['done','cancelled'].includes(b.status) ? `<button class="button danger" data-action="cancel-booking" data-id="${e(id)}">إلغاء الحجز</button>` : ''}</div>` : ''}`;
   function update() {
     const current = store.bookings.get(id); if (!current) return;
     const progress = $('#detail-progress'); if (progress) progress.innerHTML = progressHTML(current);
